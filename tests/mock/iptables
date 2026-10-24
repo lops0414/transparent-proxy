@@ -26,15 +26,19 @@ case $op in
 	-A)
 		[ "$is_output" = 1 ] || exit 0
 		case $args in
-			*" -j REDSOCKS "*) : >"$state/jump4.on" ;;
-			*" -j REDSOCKS6_BLOCK "*) : >"$state/jump6.on" ;;
+			*" -j TRANSPROXY "*) : >"$state/jump4.on" ;;
+			*" -j REDSOCKS "*) : >"$state/jump4.on" ;;      # 兼容旧链名
+			*" -j TRANSPROXY6_BLOCK "*) : >"$state/jump6.on" ;;
+			*" -j REDSOCKS6_BLOCK "*) : >"$state/jump6.on" ;;  # 兼容旧链名
 		esac
 		exit 0
 		;;
 	-D)
 		[ "$is_output" = 1 ] || exit 0
 		case $args in
+			*" -j TRANSPROXY "*) rm -f "$state/jump4.on" ;;
 			*" -j REDSOCKS "*) rm -f "$state/jump4.on" ;;
+			*" -j TRANSPROXY6_BLOCK "*) rm -f "$state/jump6.on" ;;
 			*" -j REDSOCKS6_BLOCK "*) rm -f "$state/jump6.on" ;;
 		esac
 		exit 0
@@ -42,13 +46,15 @@ case $op in
 	-C)
 		[ "$is_output" = 1 ] || exit 1
 		case $args in
+			*" -j TRANSPROXY "*) [ -f "$state/jump4.on" ] && exit 0 || exit 1 ;;
 			*" -j REDSOCKS "*) [ -f "$state/jump4.on" ] && exit 0 || exit 1 ;;
+			*" -j TRANSPROXY6_BLOCK "*) [ -f "$state/jump6.on" ] && exit 0 || exit 1 ;;
 			*" -j REDSOCKS6_BLOCK "*) [ -f "$state/jump6.on" ] && exit 0 || exit 1 ;;
 		esac
 		exit 1
 		;;
 	-S)
-		[ -f "$state/jump4.on" ] && echo '-A OUTPUT -p tcp -j REDSOCKS'
+		[ -f "$state/jump4.on" ] && echo '-A OUTPUT -p tcp -j TRANSPROXY'
 		exit 0
 		;;
 esac

@@ -68,7 +68,11 @@ def handle(conn, logfile):
 
         log_target(logfile, f"CONNECT {host}:{port}")
 
-        upstream = socket.create_connection((host, port), timeout=10)
+        # 强制 IPv4：被测环境会阻断直连 IPv6，测试服务器不能自己踩上去
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        upstream.settimeout(10)
+        upstream.connect(infos[0][4])
         conn.sendall(b"\x05\x00\x00\x01" + b"\x00\x00\x00\x00" + b"\x00\x00")
         conn.settimeout(None)
         upstream.settimeout(None)

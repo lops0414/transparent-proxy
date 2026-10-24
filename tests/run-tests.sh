@@ -3,15 +3,15 @@
 # tests/run-tests.sh —— 透明代理守护进程场景测试（全 mock，不触碰真实网络）
 #
 # 覆盖：
-#   T1  冷启动无隧道              —— 不装规则、不启 redsocks
+#   T1  冷启动无隧道              —— 不装规则、不启嗅探代理
 #   T2  先启动服务、后建隧道      —— 缺陷① 事件能否真的触发探测并应用
 #   T3  收到 disconnect 事件断开  —— 缺陷② 规则是否被摘除、网络是否恢复
 #   T4  静默断线（日志无任何记录）—— 健康看门狗兜底
 #   T5  冷启动时隧道已在          —— 启动即命中
 #   T6  有监听端口但不是代理      —— 保持直连，不误伤
 #   T7  SIGTERM 优雅退出          —— EXIT 兜底清理
-#   T8  redsocks 配置无 Tab 且语法合法（真实 redsocks -t 校验）
-#   T9  上游通了但 redsocks 链路坏 —— fail-open，绝不装规则
+#   T8  嗅探器解析器自测（真实 python 执行 --test）
+#   T9  上游通了但端到端链路坏    —— fail-open，绝不装规则
 #   T10 规则含 conntrack 豁免      —— 切换不打断既有连接
 # ==============================================================================
 set -u
@@ -42,7 +42,7 @@ new_env() {
 	: >"$ST/ipt.log"
 	: >"$ST/svc.log"
 	export MOCK_STATE="$ST"
-	export REDSOCKS_CONF="$T/redsocks.conf"
+	export SNIFFER_BIN="$ROOT/tests/mock/sniffer.py"
 	export STATE_DIR="$T/run"
 	export TPD_SKIP_ROOT_CHECK=1
 	export TICK=1
@@ -100,7 +100,6 @@ order_ok() {
 add_tunnel() { # port type
 	printf '%s\n' "$1" >>"$ST/ports"
 	printf '%s|%s\n' "$1" "$2" >>"$ST/proxies"
-	: >"$ST/redsocks_ok"
 	: >"$ST/transparent_ok"      # 端到端链路可用
 }
 
@@ -127,7 +126,7 @@ if wait_log '事件监听已就绪'; then ok "守护进程进入监听状态"; e
 sleep 1.2
 if ipt_has ' -A OUTPUT '; then bad "不应安装 OUTPUT 跳转"; else ok "未安装任何 OUTPUT 跳转"; fi
 if [ -f "$ST/jump4.on" ]; then bad "不应存在跳转"; else ok "无跳转残留"; fi
-if [ -f "$ST/redsocks_running" ]; then bad "不应启动 redsocks"; else ok "未启动 redsocks"; fi
+if [ -f "$ST/sniffer.port" ]; then bad "不应启动嗅探代理"; else ok "未启动嗅探代理"; fi
 if grep -qx 'MODE=down' "$STATE_DIR/state" 2>/dev/null; then ok "状态为 down"; else bad "状态文件异常: $(cat "$STATE_DIR/state" 2>/dev/null)"; fi
 cleanup_env
 
@@ -152,19 +151,17 @@ if log_has '命中可用代理: 端口 [7890], 协议 [socks5]'; then
 else
 	bad "协议判定异常"
 fi
-if grep -q 'port = 7890;' "$REDSOCKS_CONF" 2>/dev/null; then ok "redsocks.conf 指向 7890"; else bad "配置未生成"; fi
-if grep -q 'type = socks5;' "$REDSOCKS_CONF" 2>/dev/null; then ok "协议类型 socks5"; else bad "协议类型错误"; fi
-if grep -q "$(printf '\t')" "$REDSOCKS_CONF" 2>/dev/null; then bad "配置包含 Tab 缩进"; else ok "配置不含 Tab（空格缩进，无缩进陷阱）"; fi
-if redsocks -t -c "$REDSOCKS_CONF" >/dev/null 2>&1; then ok "真实 redsocks -t 校验通过"; else bad "真实 redsocks 拒绝该配置"; fi
+if grep -q 'UPSTREAM_PORT=7890' "$ST/sniffer.cmd" 2>/dev/null; then ok "嗅探代理上游指向 7890"; else bad "上游端口配置错误"; fi
+if [ "$(cat "$ST/sniffer.port" 2>/dev/null)" = "12345" ]; then ok "嗅探代理监听 12345"; else bad "监听端口异常"; fi
 if [ -f "$ST/jump4.on" ]; then ok "OUTPUT 跳转已安装"; else bad "OUTPUT 跳转未安装"; fi
-if [ -f "$ST/redsocks_running" ]; then ok "redsocks 已启动"; else bad "redsocks 未启动"; fi
-if grep -q 'restart redsocks OK noblock=1' "$ST/svc.log" 2>/dev/null; then
-	ok "systemctl 使用 --no-block（不会卡住 systemd 停止事务）"
+if [ -f "$ST/sniffer.port" ]; then ok "嗅探代理已启动"; else bad "嗅探代理未启动"; fi
+if grep -q 'restart redsocks' "$ST/svc.log" 2>/dev/null; then
+	bad "仍在通过 systemctl 管理本地代理（会踩停止事务死锁）"
 else
-	bad "systemctl 未使用 --no-block，停止时可能被 SIGKILL"
+	ok "本地代理由守护进程自行拉起，不经过 systemd 事务"
 fi
 if ipt_has -- '--ctstate ESTABLISHED,RELATED -j RETURN'; then ok "含 conntrack 豁免（不断流）"; else bad "缺少 conntrack 豁免"; fi
-if ipt_has -- '-A REDSOCKS -p tcp -j REDIRECT --to-ports 12345'; then ok "REDIRECT 目标端口 12345"; else bad "REDIRECT 规则缺失"; fi
+if ipt_has -- '-A TRANSPROXY -p tcp -j REDIRECT --to-ports 12345'; then ok "REDIRECT 目标端口 12345"; else bad "REDIRECT 规则缺失"; fi
 cleanup_env
 
 # ==============================================================================
@@ -182,12 +179,12 @@ emit 'pam_unix(sshd:session): session closed for user pi'
 
 if wait_log '透明代理已关闭'; then ok "断开事件触发了关闭"; else bad "断开事件未触发关闭"; fi
 if [ -f "$ST/jump4.on" ]; then bad "OUTPUT 跳转仍然存在（会断网）"; else ok "OUTPUT 跳转已摘除"; fi
-if order_ok '^iptables -t nat -D OUTPUT -p tcp -j REDSOCKS$' '^iptables -t nat -F REDSOCKS$'; then
+if order_ok '^iptables -t nat -D OUTPUT -p tcp -j TRANSPROXY$' '^iptables -t nat -F TRANSPROXY$'; then
 	ok "清理顺序正确：先摘跳转，再清链（摘除瞬间即恢复）"
 else
 	bad "清理顺序错误：先清链会留下指向空链的跳转"
 fi
-if [ -f "$ST/redsocks_running" ]; then bad "redsocks 仍在运行"; else ok "redsocks 已停止"; fi
+if [ -f "$ST/sniffer.port" ]; then bad "嗅探代理仍在运行"; else ok "嗅探代理已停止"; fi
 if grep -qx 'MODE=down' "$STATE_DIR/state"; then ok "状态回落到 down"; else bad "状态未回落"; fi
 cleanup_env
 
@@ -211,16 +208,16 @@ c_dim "== $CASE =="
 add_tunnel 1080 http-connect
 start_daemon
 if wait_log '系统级透明代理已激活'; then ok "启动即命中已有隧道"; else bad "冷启动未命中"; fi
-if grep -q 'type = http-connect;' "$REDSOCKS_CONF" 2>/dev/null; then ok "识别为 http-connect"; else bad "协议识别错误"; fi
+if grep -q 'UPSTREAM_PORT=1080' "$ST/sniffer.cmd" 2>/dev/null; then ok "识别为 http-connect（1080）"; else bad "协议识别错误"; fi
 if [ -f "$ST/jump4.on" ]; then ok "规则已安装"; else bad "规则未安装"; fi
-if [ -f "$ST/redsocks_running" ]; then ok "redsocks 运行中"; else bad "redsocks 未运行"; fi
+if [ -f "$ST/sniffer.port" ]; then ok "嗅探代理运行中"; else bad "嗅探代理未运行"; fi
 
 # ---------------------------------------------------------------- T7 同场景续做
 CASE="T7 SIGTERM 优雅退出"
 c_dim "== $CASE =="
 stop_daemon
 if [ -f "$ST/jump4.on" ]; then bad "SIGTERM 后跳转残留（会断网）"; else ok "SIGTERM 后跳转已摘除"; fi
-if [ -f "$ST/redsocks_running" ]; then bad "SIGTERM 后 redsocks 仍在"; else ok "SIGTERM 后 redsocks 已停"; fi
+if [ -f "$ST/sniffer.port" ]; then bad "SIGTERM 后嗅探代理仍在"; else ok "SIGTERM 后嗅探代理已停"; fi
 if grep -qx 'MODE=down' "$STATE_DIR/state" 2>/dev/null; then ok "退出时状态已回落"; else bad "退出时状态未回落"; fi
 cleanup_env
 
@@ -234,11 +231,22 @@ wait_log '事件监听已就绪'
 emit 'Accepted publickey for pi from 192.168.3.52 port 62004 ssh2: ED25519 SHA256:abcdef'
 if wait_log '未检测到可用代理'; then ok "非代理端口未被误判"; else bad "探测结论缺失"; fi
 if [ -f "$ST/jump4.on" ]; then bad "误装了规则"; else ok "未安装规则，保持直连"; fi
-if [ -f "$ST/redsocks_running" ]; then bad "无需启动 redsocks"; else ok "未启动 redsocks"; fi
+if [ -f "$ST/sniffer.port" ]; then bad "无需启动嗅探代理"; else ok "未启动嗅探代理"; fi
 cleanup_env
 
 # ==============================================================================
-CASE="T9 上游通但 redsocks 链路坏 → fail-open"
+CASE="T8 嗅探器解析器自测"
+new_env
+c_dim "== $CASE =="
+if python3 "$ROOT/transparent-sniffer.py" --test >/dev/null 2>&1; then
+	ok "TLS SNI / HTTP Host 解析器自测通过"
+else
+	bad "嗅探器解析器自测失败"
+fi
+cleanup_env
+
+# ==============================================================================
+CASE="T9 上游通但端到端链路坏 → fail-open"
 new_env
 c_dim "== $CASE =="
 start_daemon
@@ -249,7 +257,7 @@ emit 'Accepted password for pi from 192.168.3.52 port 62004 ssh2'
 if wait_log '链路自检失败'; then ok "识别出链路不可用"; else bad "未做链路自检"; fi
 if wait_log '透明代理已关闭'; then ok "自动回滚"; else bad "未回滚"; fi
 if [ -f "$ST/jump4.on" ]; then bad "链路坏却装了规则（会断网）"; else ok "未安装规则（fail-open）"; fi
-if [ -f "$ST/redsocks_running" ]; then bad "redsocks 未被停止"; else ok "redsocks 已停止"; fi
+if [ -f "$ST/sniffer.port" ]; then bad "嗅探代理未被停止"; else ok "嗅探代理已停止"; fi
 cleanup_env
 
 # ==============================================================================

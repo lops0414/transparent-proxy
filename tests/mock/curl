@@ -1,7 +1,7 @@
 #!/bin/bash
 # 测试替身：curl
 # 根据 $MOCK_STATE/proxies 中的 "port|type" 决定上游代理是否可用；
-# 对 127.0.0.1:12345（redsocks 本身）则看 $MOCK_STATE/redsocks_ok 标记。
+
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 
 proxy=""; out=""
@@ -22,11 +22,6 @@ fi
 port=$(printf '%s' "$proxy" | sed -nE 's#^[a-z0-9]+://127\.0\.0\.1:([0-9]+)$#\1#p')
 if [ -z "$port" ]; then
 	echo 000
-	exit 0
-fi
-
-if [ "$port" = "12345" ]; then
-	[ -f "$state/redsocks_ok" ] && echo 204 || echo 000
 	exit 0
 fi
 

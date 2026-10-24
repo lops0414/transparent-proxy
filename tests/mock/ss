@@ -1,7 +1,7 @@
 #!/bin/bash
 # 测试替身：ss
 # 监听端口来源：$MOCK_STATE/ports（用例写入）；
-# redsocks 处于运行态时额外监听 12345。
+# 嗅探代理运行时额外监听它自己的端口（$MOCK_STATE/sniffer.port）。
 # 行为对齐真实 ss：带过滤器时依然输出命中的行，而不是只给退出码。
 state=${MOCK_STATE:?MOCK_STATE 未设置}
 
@@ -14,7 +14,7 @@ done
 
 listeners() {
 	cat "$state/ports" 2>/dev/null
-	[ -f "$state/redsocks_running" ] && echo 12345
+	[ -f "$state/sniffer.port" ] && cat "$state/sniffer.port"
 	true
 }
 

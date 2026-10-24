@@ -1,13 +1,14 @@
 [Unit]
 Description=Transparent Proxy Daemon (SSH reverse tunnel -> system-wide transparent proxy)
 Documentation=file:///usr/local/share/doc/transparent-proxy/README.md
-# 只依赖 redsocks。不要把 ssh.service 写进 After/Wants：
+# 不要把 ssh.service 写进 After/Wants：
 #   Ubuntu/Debian 24.04 默认启用 ssh.socket 套接字激活，ssh.service 平时是
 #   inactive 状态，把它排在前面只会让服务启动时机被 sshd 生命周期绑架。
 #   本守护进程靠 journal + 内核 socket 表监听隧道上线/下线，与 sshd 是否
 #   正在运行完全解耦——先启动它、后建隧道，一样能立刻探测并应用。
-After=network-online.target redsocks.service
-Wants=network-online.target redsocks.service
+# 也不需要把 redsocks 排进来：V7.1 起本地代理是本项目自带的嗅探器。
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
