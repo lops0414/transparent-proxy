@@ -581,9 +581,11 @@ tick() {
 		if [ $((now - LAST_RECONCILE)) -lt "$MIN_RECONCILE_GAP" ]; then
 			return 0
 		fi
+		# comm 要求**字典序**输入（不是数值序），否则会报 "file 2 is not in
+		# sorted order" 并给出错误的差集。这里必须 LC_ALL=C sort -u。
 		newp=$(comm -13 \
-			<(printf '%s\n' "$KNOWN_PORTS" | tr ' ' '\n' | sed '/^$/d' | sort -un) \
-			<(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort -un) | tr '\n' ' ')
+			<(printf '%s\n' "$KNOWN_PORTS" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u) \
+			<(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u) | tr '\n' ' ')
 		KNOWN_PORTS=$cur
 		newp=$(printf '%s' "$newp" | sed -E 's/^ +//; s/ +$//')
 		if [ -n "$newp" ]; then
