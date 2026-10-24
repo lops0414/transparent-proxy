@@ -15,3 +15,6 @@ __pycache__/
 
 # 单元测试仅本地开发使用，不随仓库分发
 transparent-proxy_test.go
+
+# 打包产物
+/dist/

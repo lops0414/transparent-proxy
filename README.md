@@ -196,10 +196,37 @@ sudo tail -20 /run/transparent-proxy/sniffer.log
 
 ## 四、快速开始
 
+### 方式一：装 deb 包（推荐，机器上不用装 Go）
+
+```bash
+# 从 Releases 下载对应 Ubuntu 版本的 arm64 包
+sudo apt install ./transparent-proxy_8.0.0~ubuntu24.04_arm64.deb
+```
+
+装完自动 `enable` 并启动服务；卸载：
+
+```bash
+sudo apt remove transparent-proxy     # 移除程序与单元
+sudo apt purge  transparent-proxy     # 额外清掉 /run/transparent-proxy
+```
+
+包是 **arm64**。支持 Ubuntu 20.04 / 22.04 / 24.04，版本由 GitHub Actions 按你选的
+目标版本构建（仓库 → Actions → “构建 .deb（arm64）” → Run workflow，默认 24.04），
+产物同时上传为 artifact 并发布到 Release。
+
+### 方式二：源码安装
+
 ```bash
 git clone https://github.com/sfqr0414/transparent-proxy.git
 cd transparent-proxy
 sudo bash install.sh              # 需要 Go 工具链；也可先 make build 再拷二进制
+```
+
+自己打包（不改系统，只产出文件）：
+
+```bash
+bash packaging/deb/build.sh                  # dist/transparent-proxy_8.0.0~ubuntu24.04_arm64.deb
+VERSION=8.0.1 UBUNTU=22.04 bash packaging/deb/build.sh
 ```
 
 然后在你自己的电脑上建隧道（三个占位符的含义见开头的表格）：
@@ -333,6 +360,8 @@ sudo bash tests/bench.sh      # 性能基准（独立 netns）
 transparent-proxy.go          实现（单文件，1600+ 行）
 transparent-proxy.service     systemd 单元
 install.sh                    编译安装（幂等）
+packaging/deb/build.sh        deb 打包脚本（arm64 / 指定 Ubuntu 版本）
+.github/workflows/deb.yml    GitHub Actions：手动选 Ubuntu 版本构建并发布
 Makefile                      build / e2e / install
 tests/real-e2e.sh             真机端到端验收
 tests/bench*.py, bench.sh     性能基准

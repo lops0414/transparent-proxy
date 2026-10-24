@@ -1,0 +1,141 @@
+name: 构建 .deb（arm64）
+
+on:
+  # 手动触发：选 Ubuntu 版本 → 出 arm64 包 → 自动发布 Release
+  workflow_dispatch:
+    inputs:
+      ubuntu_version:
+        description: 目标 Ubuntu 版本
+        type: choice
+        options:
+          - "24.04"
+          - "22.04"
+          - "20.04"
+        default: "24.04"
+      version:
+        description: 包版本号（留空则用 8.0.0）
+        type: string
+        required: false
+        default: ""
+      create_release:
+        description: 构建完成后创建 / 更新 GitHub Release
+        type: boolean
+        default: true
+
+  # 打标签时也自动出一个包（v8.1 → 版本 8.1）
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deb-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: arm64 · Ubuntu ${{ inputs.ubuntu_version || '24.04' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22.x"
+          cache: false
+
+      - name: 计算版本与标签
+        id: meta
+        env:
+          IN_UBUNTU: ${{ inputs.ubuntu_version }}
+          IN_VERSION: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            UB="${IN_UBUNTU:-24.04}"
+            VER="${IN_VERSION:-8.0.0}"
+            TAG="deb-v${VER}-u${UB}-arm64"
+          else
+            # 标签触发：v8.1 → 8.1
+            UB="${IN_UBUNTU:-24.04}"
+            VER="${REF_NAME#v}"
+            TAG="${REF_NAME}"
+          fi
+          echo "ub=${UB}"   >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "目标: Ubuntu ${UB} / 版本 ${VER} / 标签 ${TAG}"
+
+      - name: 准备 QEMU（arm64）
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: 构建 arm64 包
+        env:
+          VERSION: ${{ steps.meta.outputs.ver }}
+          UBUNTU: ${{ steps.meta.outputs.ub }}
+          ARCH: arm64
+          USE_CONTAINER: "1"
+        run: |
+          set -euo pipefail
+          bash packaging/deb/build.sh
+          f=$(ls dist/*.deb)
+          echo "产物: $f"
+          # 硬校验：架构必须是 arm64，二进制必须是 aarch64
+          arch=$(dpkg-deb -f "$f" Architecture)
+          echo "Architecture: $arch"
+          [ "$arch" = "arm64" ] || { echo "::error::架构不是 arm64"; exit 1; }
+          dpkg-deb -x "$f" /tmp/pkg
+          file /tmp/pkg/usr/bin/transparent-proxy
+          file /tmp/pkg/usr/bin/transparent-proxy | grep -qi "aarch64\|ARM aarch64" \
+            || { echo "::error::二进制不是 arm64"; exit 1; }
+          /tmp/pkg/usr/bin/transparent-proxy version
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: transparent-proxy-arm64-ubuntu${{ steps.meta.outputs.ub }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 发布 Release
+        if: ${{ inputs.create_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: transparent-proxy ${{ steps.meta.outputs.ver }} · Ubuntu ${{ steps.meta.outputs.ub }} · arm64
+          files: |
+            dist/*.deb
+            dist/SHA256SUMS
+          draft: false
+          prerelease: false
+          body: |
+            ### 安装（Ubuntu ${{ steps.meta.outputs.ub }} / arm64）
+
+            ```bash
+            sudo apt install ./transparent-proxy_${{ steps.meta.outputs.ver }}~ubuntu${{ steps.meta.outputs.ub }}_arm64.deb
+            ```
+
+            安装即启用 `transparent-proxy.service`，之后在你自己的电脑上建隧道即可：
+
+            ```bash
+            ssh -N -R 7890:127.0.0.1:57777 <用户>@<树莓派地址>
+            ```
+
+            ### 校验
+
+            ```bash
+            sha256sum -c SHA256SUMS
+            ```
+
+            ```
+            ${{ steps.meta.outputs.ver }} / Ubuntu ${{ steps.meta.outputs.ub }} / arm64
+            ```
