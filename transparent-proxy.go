@@ -84,6 +84,7 @@ type config struct {
 	ProbeGap    time.Duration
 
 	ScanEvery       time.Duration // 端口表兜底扫描的最小间隔（事件到来时立即扫）
+	PortEvents      bool          // 启用内核 kprobe 端口事件（成功后不再周期扫描）
 	HealthEvery     int
 	HealthFailLimit int
 
@@ -157,6 +158,7 @@ func loadConfig() *config {
 		ProbeGap:    envDur("PROBE_GAP", 200*time.Millisecond),
 
 		ScanEvery:       envDur("SCAN_EVERY", 5*time.Second),
+		PortEvents:      envBool("PORT_EVENTS", true),
 		HealthEvery:     envInt("HEALTH_EVERY", 60),
 		HealthFailLimit: envInt("HEALTH_FAIL_LIMIT", 2),
 		MinReconcileGap: envDur("MIN_RECONCILE_GAP", 2*time.Second),
@@ -1277,6 +1279,8 @@ type daemon struct {
 	retryDelay   time.Duration
 	healthTick   int
 	healthFails  int
+	wake         chan struct{} // 内核端口事件 → 事件循环
+	portEvents   bool          // 端口事件源是否在线
 	lockFile     *os.File
 	shuttingDown bool
 }
@@ -1296,6 +1300,7 @@ func newDaemon(cfg *config) *daemon {
 		proxy:      newProxyServer(cfg, newLogger()),
 		http:       &http.Client{Transport: tr, Timeout: 8 * time.Second},
 		mode:       "down",
+		wake:       make(chan struct{}, 1),
 		knownPorts: map[int]bool{},
 		retryDelay: cfg.RetryDelay,
 	}
@@ -1379,6 +1384,7 @@ func (d *daemon) bringUp(port int, kind, why string) bool {
 		d.bringDown("链路自检失败")
 		return false
 	}
+	d.proxy.conns.Store(0) // 激活自检产生的连接不算业务流量
 
 	d.mode = "up"
 	d.tunnelPort = port
@@ -1455,16 +1461,24 @@ func (d *daemon) tick() {
 			d.repair("嗅探代理进程已退出")
 			return
 		}
-		d.healthTick++
-		if d.healthTick >= d.cfg.HealthEvery {
-			d.healthTick = 0
+		if d.portEvents {
+			// 有心跳事件源时，ticker 的周期本身就是自检间隔，不必再数拍子
 			d.healthCheck()
+		} else {
+			d.healthTick++
+			if d.healthTick >= d.cfg.HealthEvery {
+				d.healthTick = 0
+				d.healthCheck()
+			}
 		}
 	}
 
 	// 端口表是兜底信号：内核没有"有端口开始监听"这种事件，
 	// 只能隔一段时间枚举一次。默认 5 秒，单次 ~1.3 ms → 空闲约 0.026% 单核。
 	// sshd 日志事件到来时会立刻触发一次扫描，不必等这个周期。
+	if d.portEvents {
+		return // 有内核事件，无需枚举
+	}
 	if !d.lastScan.IsZero() && time.Since(d.lastScan) < d.cfg.ScanEvery {
 		return
 	}
@@ -1473,6 +1487,9 @@ func (d *daemon) tick() {
 
 // scan 枚举一次监听端口并据此推进状态。
 func (d *daemon) scan() {
+	if d.cfg.Verbose {
+		d.log.printf("· 扫描端口表")
+	}
 	d.lastScan = time.Now()
 	cur := listenPorts()
 
@@ -1507,10 +1524,17 @@ func (d *daemon) scan() {
 // healthCheck 只在"确实有流量"时才真的发请求：
 // 闲着的机器上没人用的是哪条链路，自检只是白花一次 TLS 握手。
 func (d *daemon) healthCheck() {
-	if d.proxy.conns.Swap(0) == 0 {
-		return // 上一轮之后没有任何连接，跳过
+	if n := d.proxy.conns.Swap(0); n == 0 {
+		if d.cfg.Verbose {
+			d.log.printf("· 无流量，跳过自检")
+		}
+		return
+	} else if d.cfg.Verbose {
+		d.log.printf("· 自检（期间 %d 条连接）", n)
 	}
-	if d.verify() {
+	ok := d.verify()
+	d.proxy.conns.Store(0) // 自检自身也会穿过代理，不能算成"有流量"
+	if ok {
 		d.healthFails = 0
 		return
 	}
@@ -1599,10 +1623,198 @@ func (d *daemon) journalStream(ctx context.Context, out chan<- string) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// 端口事件源：kprobe + trace_pipe（等价于 socket 版 inotify）
+// ---------------------------------------------------------------------------
+//
+// Linux 没有 socket 的 inotify，但有内核探针。监听端口的出现/消失只对应两个
+// 内核函数：
+//
+//	r:inet_listen            有进程开始监听（函数返回时端口已在表里）
+//	r:inet_csk_listen_stop   监听 socket 被关闭（返回时端口已消失）
+//
+// 用 kretprobe 而不是入口探针，避免"事件到了但端口还没出现"的竞态。
+// 事件经 trace_pipe 推上来，读阻塞时不消耗 CPU；只有真的收到事件才扫一次
+// 端口表（1.3 ms）。于是空闲时是 0，而不是"每秒扫一次"。
+//
+// 用独立的 tracefs 实例：只在自己的实例里 enable，不改全局 tracing_on，
+// 也不污染其他使用者的缓冲区。
+
+const (
+	kprobeListenName = "tpx_listen"
+	kprobeStopName   = "tpx_stop"
+)
+
+// tracefsRoot 找到 tracefs 挂载点；debugfs 路径是老内核的兼容位置。
+func tracefsRoot() string {
+	for _, p := range []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"} {
+		if _, err := os.Stat(filepath.Join(p, "kprobe_events")); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// writeSys 往 sysfs/tracefs 的控制文件写一条命令。
+// 必须用追加方式打开：用 O_TRUNC 打开 kprobe_events 会把**上一条**注册覆盖掉，
+// 表现为"注册两个探针，只剩最后一个"。
+func writeSys(path, content string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(content)
+	return err
+}
+
+// removePortProbes 清掉残留探针（进程被 SIGKILL 时会留在内核里）。
+func removePortProbes(base string) {
+	for _, n := range []string{kprobeListenName, kprobeStopName} {
+		_ = writeSys(filepath.Join(base, "kprobe_events"), "-:"+n+"\n")
+	}
+}
+
+type portWatcher struct {
+	base string
+	inst string
+	file *os.File
+}
+
+// startPortWatcher 订阅内核的"开始监听/停止监听"事件，成功后通过 notify 回调。
+// dead 在事件流断掉时被关闭，调用方据此退回周期扫描。
+func startPortWatcher(notify func(), dead chan<- struct{}) (*portWatcher, error) {
+	base := tracefsRoot()
+	if base == "" {
+		return nil, errors.New("找不到 tracefs")
+	}
+	inst := filepath.Join(base, "instances", "transproxy")
+	// tracefs 里的文件删不掉，实例只能用 rmdir 移除。
+	// 上一个实例可能还在退出中（它的 trace_pipe 还没放掉），这里重试几次。
+	for i := 0; ; i++ {
+		if _, err := os.Stat(inst); err != nil {
+			break
+		}
+		if err := os.Remove(inst); err == nil {
+			break
+		} else if i >= 15 {
+			return nil, fmt.Errorf("旧实例 %s 无法移除（可能仍有进程在用）: %w", inst, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	w := &portWatcher{base: base, inst: inst}
+	ok := false
+	defer func() {
+		if !ok {
+			w.stop()
+		}
+	}()
+
+	removePortProbes(base)
+	for _, cmd := range []string{
+		"r:" + kprobeListenName + " inet_listen",
+		"r:" + kprobeStopName + " inet_csk_listen_stop",
+	} {
+		if err := writeSys(filepath.Join(base, "kprobe_events"), cmd+"\n"); err != nil {
+			return nil, fmt.Errorf("注册探针 %q: %w", cmd, err)
+		}
+	}
+	// 实例要等探针注册好再建，这样它的事件目录里才有这两个探针
+	if err := os.Mkdir(inst, 0o755); err != nil {
+		return nil, fmt.Errorf("创建 tracefs 实例: %w", err)
+	}
+	for _, n := range []string{kprobeListenName, kprobeStopName} {
+		if err := writeSys(filepath.Join(inst, "events/kprobes", n, "enable"), "1\n"); err != nil {
+			return nil, fmt.Errorf("启用探针 %s: %w", n, err)
+		}
+	}
+	f, err := os.Open(filepath.Join(inst, "trace_pipe"))
+	if err != nil {
+		return nil, fmt.Errorf("打开 trace_pipe: %w", err)
+	}
+	w.file = f
+	ok = true
+	go w.loop(notify, dead)
+	return w, nil
+}
+
+func (w *portWatcher) loop(notify func(), dead chan<- struct{}) {
+	defer close(dead)
+	br := bufio.NewReaderSize(w.file, 64*1024)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if strings.Contains(line, kprobeListenName) || strings.Contains(line, kprobeStopName) {
+			notify()
+		}
+	}
+}
+
+func (w *portWatcher) stop() {
+	if w.file != nil {
+		_ = w.file.Close()
+	}
+	for _, n := range []string{kprobeListenName, kprobeStopName} {
+		_ = writeSys(filepath.Join(w.inst, "events/kprobes", n, "enable"), "0\n")
+	}
+	removePortProbes(w.base)
+	// 只清我们自己的实例；rmdir 失败（读端还没放掉）不影响正确性
+	_ = os.Remove(w.inst)
+}
+
+// watchCmd 只启动端口事件源并打印收到的事件，用于诊断 kprobe 是否可用。
+func watchCmd() {
+	dead := make(chan struct{})
+	start := time.Now()
+	w, err := startPortWatcher(func() {
+		fmt.Printf("[%6.3fs] 📡 端口事件\n", time.Since(start).Seconds())
+	}, dead)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("✅ 端口事件源已就绪，监听 10 秒…")
+	select {
+	case <-dead:
+		fmt.Println("⚠ 事件流结束")
+	case <-time.After(10 * time.Second):
+	}
+	w.stop()
+	fmt.Println("已清理")
+}
+
 func (d *daemon) eventLoop(ctx context.Context) {
 	jlines := make(chan string, 64)
 	go d.journalStream(ctx, jlines)
-	healthTicker := time.NewTicker(d.cfg.Tick)
+
+	portDead := make(chan struct{})
+	if d.cfg.PortEvents {
+		w, err := startPortWatcher(func() {
+			select {
+			case d.wake <- struct{}{}:
+			default: // 已经有一个待处理事件，合并掉
+			}
+		}, portDead)
+		if err != nil {
+			d.log.printf("⚠ 内核端口事件不可用（%v），退回 %s 周期扫描", err, d.cfg.ScanEvery)
+		} else {
+			d.portEvents = true
+			defer w.stop()
+			d.log.printf("📡 端口事件源: kprobe inet_listen / inet_csk_listen_stop（无轮询，空闲 0 CPU）")
+		}
+	} else {
+		d.log.printf("📡 端口事件源已禁用，使用 %s 周期扫描", d.cfg.ScanEvery)
+	}
+
+	// 有内核端口事件时，事件循环只在自检间隔上醒来（默认 60 秒）；
+	// 否则要靠 1 秒心跳去轮询端口表。
+	tickDur := d.cfg.Tick
+	if d.portEvents {
+		tickDur = time.Duration(d.cfg.HealthEvery) * d.cfg.Tick
+	}
+	healthTicker := time.NewTicker(tickDur)
 	defer healthTicker.Stop()
 
 	for {
@@ -1611,6 +1823,14 @@ func (d *daemon) eventLoop(ctx context.Context) {
 			return
 		case line := <-jlines:
 			d.onJournalLine(line)
+		case <-d.wake: // 内核说"有监听端口变化"，扫一次
+			d.lastScan = time.Time{}
+			d.scan()
+		case <-portDead: // 事件流断了 → 退回周期扫描
+			if d.portEvents {
+				d.portEvents = false
+				d.log.printf("⚠ 端口事件流中断，改回 %s 周期扫描", d.cfg.ScanEvery)
+			}
 		case <-healthTicker.C:
 			d.tick()
 		}
@@ -1797,6 +2017,7 @@ func usage() {
   transparent-proxy cleanup    紧急恢复网络（摘除全部规则）
   transparent-proxy status     查看状态与最近解析记录
   transparent-proxy probe      手动诊断：列出候选端口并逐个探测
+  transparent-proxy watch      手动诊断：只监听内核端口事件（10 秒）
   transparent-proxy version    版本号
 `, appVersion)
 }
@@ -1815,7 +2036,7 @@ func main() {
 	case "status":
 		statusCmd(cfg)
 		return
-	case "cleanup", "probe", "run":
+	case "cleanup", "probe", "run", "watch":
 		if os.Geteuid() != 0 {
 			fmt.Fprintln(os.Stderr, "⚡ 需要 root 权限：sudo transparent-proxy "+sub)
 			os.Exit(1)
@@ -1827,9 +2048,14 @@ func main() {
 
 	switch sub {
 	case "cleanup":
+		if base := tracefsRoot(); base != "" {
+			removePortProbes(base)
+		}
 		cleanupCmd(cfg)
 	case "probe":
 		probeCmd(cfg)
+	case "watch":
+		watchCmd()
 	default:
 		runDaemon(cfg)
 	}
