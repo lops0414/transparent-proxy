@@ -142,5 +142,6 @@ echo
 echo "==> 完成: $OUT/${DEB_NAME}"
 dpkg-deb -f "$OUT/${DEB_NAME}" Package Version Architecture Depends
 ls -lh "$OUT/${DEB_NAME}" | awk '{print "    大小:", $5}'
-sha256sum "$OUT/${DEB_NAME}" > "$OUT/SHA256SUMS"
+# 只写文件名，不写构建机的绝对路径，用户才能直接 sha256sum -c
+( cd "$OUT" && sha256sum "${DEB_NAME}" > SHA256SUMS )
 cat "$OUT/SHA256SUMS"

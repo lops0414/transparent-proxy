@@ -112,6 +112,7 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: transparent-proxy ${{ steps.meta.outputs.ver }} · Ubuntu ${{ steps.meta.outputs.ub }} · arm64
+          overwrite_files: true
           files: |
             dist/*.deb
             dist/SHA256SUMS
