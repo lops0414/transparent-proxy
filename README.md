@@ -200,7 +200,7 @@ sudo tail -20 /run/transparent-proxy/sniffer.log
 
 ```bash
 # 从 Releases 下载对应 Ubuntu 版本的 arm64 包
-sudo apt install ./transparent-proxy_8.0.0~ubuntu24.04_arm64.deb
+sudo apt install ./transparent-proxy_8.0.0-0ubuntu24.04_arm64.deb
 ```
 
 装完自动 `enable` 并启动服务；卸载：
@@ -225,7 +225,7 @@ sudo bash install.sh              # 需要 Go 工具链；也可先 make build �
 自己打包（不改系统，只产出文件）：
 
 ```bash
-bash packaging/deb/build.sh                  # dist/transparent-proxy_8.0.0~ubuntu24.04_arm64.deb
+bash packaging/deb/build.sh                  # dist/transparent-proxy_8.0.0-0ubuntu24.04_arm64.deb
 VERSION=8.0.1 UBUNTU=22.04 bash packaging/deb/build.sh
 ```
 

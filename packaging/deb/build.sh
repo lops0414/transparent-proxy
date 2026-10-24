@@ -5,7 +5,7 @@
 #   VERSION=8.0.1 UBUNTU=22.04 bash packaging/deb/build.sh
 #   USE_CONTAINER=1 bash packaging/deb/build.sh      # 在 ubuntu:<版本> 的 arm64 容器里打 deb（CI 用）
 #
-# 产物: dist/transparent-proxy_<版本>~ubuntu<版本>_<架构>.deb
+# 产物: dist/transparent-proxy_<版本>-0ubuntu<发行版>_<架构>.deb
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -25,7 +25,10 @@ esac
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-DEB_NAME="transparent-proxy_${VERSION}~ubuntu${UBUNTU}_${ARCH}.deb"
+# 版本用 Debian 惯用的 "<上游>-0ubuntu<发行版>"，全是可以安全出现在文件名里的字符
+# （GitHub Release 会把 ~ 和 + 改写成 . ，所以不能用 ~ubuntu）
+PKG_VERSION="${VERSION}-0ubuntu${UBUNTU}"
+DEB_NAME="transparent-proxy_${PKG_VERSION}_${ARCH}.deb"
 
 echo "==> 构建二进制 (linux/$GOARCH)"
 stage=$(mktemp -d)
@@ -51,7 +54,7 @@ installed_kb=$(du -sk "$stage/usr" | cut -f1)
 
 cat > "$stage/DEBIAN/control" <<EOF
 Package: transparent-proxy
-Version: ${VERSION}~ubuntu${UBUNTU}
+Version: ${PKG_VERSION}
 Architecture: ${ARCH}
 Maintainer: sfqr0414 <sfqr0414@gmail.com>
 Installed-Size: ${installed_kb}

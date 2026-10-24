@@ -121,7 +121,7 @@ jobs:
             ### 安装（Ubuntu ${{ steps.meta.outputs.ub }} / arm64）
 
             ```bash
-            sudo apt install ./transparent-proxy_${{ steps.meta.outputs.ver }}~ubuntu${{ steps.meta.outputs.ub }}_arm64.deb
+            sudo apt install ./transparent-proxy_${{ steps.meta.outputs.ver }}-0ubuntu${{ steps.meta.outputs.ub }}_arm64.deb
             ```
 
             安装即启用 `transparent-proxy.service`，之后在你自己的电脑上建隧道即可：
