@@ -1,13 +1,17 @@
-# 运行时 / 构建产物
+# 构建产物
+/transparent-proxy
+*.test
+
+# 运行时 / 临时
 __pycache__/
 *.pyc
 *.tmp
 *.swp
 *~
 
-# 测试与调试临时目录（正常情况下都落在 /tmp，不在仓库内）
-/tmp/
-
 # 编辑器
 .vscode/
 .idea/
+
+# 单元测试仅本地开发使用，不随仓库分发
+transparent-proxy_test.go

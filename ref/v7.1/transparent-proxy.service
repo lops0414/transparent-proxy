@@ -1,0 +1,38 @@
+[Unit]
+Description=Transparent Proxy Daemon (SSH reverse tunnel -> system-wide transparent proxy)
+Documentation=file:///usr/local/share/doc/transparent-proxy/README.md
+# 不要把 ssh.service 写进 After/Wants：
+#   Ubuntu/Debian 24.04 默认启用 ssh.socket 套接字激活，ssh.service 平时是
+#   inactive 状态，把它排在前面只会让服务启动时机被 sshd 生命周期绑架。
+#   本守护进程靠 journal + 内核 socket 表监听隧道上线/下线，与 sshd 是否
+#   正在运行完全解耦——先启动它、后建隧道，一样能立刻探测并应用。
+# 也不需要把 redsocks 排进来：V7.1 起本地代理是本项目自带的嗅探器。
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+
+# 运行即为 root，以下能力声明仅用于明确表达所需权限边界
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+
+ExecStart=/usr/local/bin/transparent-proxy-daemon.sh
+# 无论服务如何退出（含崩溃、systemctl stop、机器关机），都兜底拆规则恢复直连
+ExecStopPost=-/usr/local/bin/transparent-proxy-daemon.sh cleanup
+
+Restart=on-failure
+RestartSec=5s
+
+# 让脚本自己先收到 SIGTERM（它会优雅清理），再对其余子进程（journalctl）补刀
+KillMode=mixed
+TimeoutStopSec=20s
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=transparent-proxy
+
+[Install]
+WantedBy=multi-user.target

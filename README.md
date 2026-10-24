@@ -1,309 +1,323 @@
-# 树莓派 SSH 反向隧道系统级透明代理 · 部署与排障手册
+# 树莓派 SSH 反向隧道 · 系统级透明代理
 
-> 版本：**V7.1**
-> - V7.0：修复 V6.1 两个致命缺陷（"探测不到隧道"、"断线后彻底断网"）。
-> - **V7.1：本地代理从 `redsocks` 换成本项目自带的 SNI 嗅探器 —— 域名交给反向隧道另一侧解析，本机 DNS 是否被污染都不再影响 TLS 站点，也不必写死任何 IP。**
->
-> 本目录已按文件拆分，可直接复制留存并随时部署。
+> **V8.0** · Go 单文件 · 静态二进制 · 无第三方依赖
 
----
-
-## 一、文件清单
-
-| 文件 | 用途 | 安装位置 |
-| --- | --- | --- |
-| `transparent-proxy-daemon.sh` | 主守护进程（事件 + 探测 + 规则 + 自检） | `/usr/local/bin/transparent-proxy-daemon.sh` |
-| `transparent-sniffer.py` | 透明代理本体：从 SNI/Host 取域名，交给上游解析 | `/usr/local/lib/transparent-proxy/transparent-sniffer.py` |
-| `transparent-proxy.service` | systemd 服务单元 | `/etc/systemd/system/transparent-proxy.service` |
-| `install.sh` | 一键安装（幂等） | — |
-| `README.md` | 本手册 | `/usr/local/share/doc/transparent-proxy/README.md` |
-| `tests/` | 自动化验证（见第九节） | — |
-
-**快速部署：**
+树莓派上什么都不用配：在**你自己的电脑**上建一条 SSH 反向隧道，把本机代理端口
+映射到树莓派，整台树莓派的出站流量就自动走进这条隧道，所有程序照常上网、
+无需任何代理设置；这条 SSH 一断，网络立刻恢复直连，不留规则、不留进程。
 
 ```bash
-sudo bash install.sh               # 装文件 + 启动服务
-sudo bash install.sh --no-start    # 只装文件，稍后手动启动
+# 在你自己电脑上执行（Windows / macOS / Linux 命令相同）
+ssh -N -R <树莓派端口>:127.0.0.1:<本机代理端口> <用户>@<树莓派地址>
 ```
 
-> 安装过程**不会修改系统 DNS 配置**，也不会写任何 `/etc/hosts` 条目。
+| 占位符 | 含义 | 举例 |
+|---|---|---|
+| `<树莓派端口>` | 隧道在树莓派上的落地端口，**随便填**，程序会自动发现 | `7890` |
+| `<本机代理端口>` | 你电脑上代理软件监听的 HTTP / SOCKS5 端口 | `57777` |
+| `<用户>@<树莓派地址>` | 你平时 `ssh` 登录树莓派用的账户和地址 | `pi@raspberrypi.local` |
+
+命令里没有需要和本程序对齐的东西：端口不用改代码，也不要求是 7890，
+只要别占用 22 和 12345 即可。
+
+> 本程序只需要 **Linux + `iptables` + root**，不限于树莓派；文中"树莓派"泛指
+> 运行本程序的那台 Linux 机器，端口、用户、地址都请替换成你自己的。
 
 ---
 
-## 二、它在做什么
+## 一、需求与实现
 
-```
-  Windows 上的代理软件 (Clash/v2rayN/…, 监听 57777, 开"允许局域网")
-        ↑
-        │ ssh -N -R 7890:127.0.0.1:57777 pi@<树莓派>
-        │   （把 Windows 的 57777 反向映射成树莓派上的 127.0.0.1:7890）
-        ↓
-  树莓派 127.0.0.1:7890   ←── 本守护进程自动发现这个"新出现的监听端口"
-        ↓
-  transparent-sniffer.py (127.0.0.1:12345)
-        │   读客户端首包 → TLS SNI / HTTP Host → 得到真实域名
-        │   再向上游发  CONNECT <域名>:443   （而不是 <IP>:443）
-        ↓
-  iptables -t nat OUTPUT → TRANSPROXY 链 → REDIRECT 12345
-        ↑
-  树莓派上**所有**新建 TCP 连接（含 apt / curl / 任何服务），无需逐个配代理
-```
+### ① 无感探测反代
 
-`iptables` 的 nat 表只处理**新建**连接，已建立的连接由 conntrack 记住，所以
-开关代理时既有的 SSH 会话、正在传输的数据都不会被切断。
+**需求**：不要在树莓派上配置"隧道端口是多少、对端是 SOCKS5 还是 HTTP 代理"，
+也不要规定必须先启动服务还是先建隧道。
 
----
+**实现**：
 
-## 三、为什么必须是"嗅探"，而不能只转发 IP
+- **双事件源**：`journalctl -f -t sshd` 的登录/断连事件 + `/proc/net/tcp{,6}` 每秒快照
+- **端口表是硬事实**：即使 sshd 日志格式变了、rsyslog 挂了，新端口出现依然会被发现
+- **自动识别协议**：先按 HTTP 代理发 `CONNECT`，不通用再按 SOCKS5 握手，命中哪个用哪个
+- **冷启动校准**：服务后启动也能立刻发现"隧道其实早就连好了"（启动即探测一次）
+- **并发探测**：所有候选端口同时探测，总预算 4 秒，不串行等待
+- **排除噪声**：`<1024`、22、12345，以及 53/139/445/631/3306/3389 不参与探测
+- **零配置**：端口、协议、时机全部自动判定；`transparent-proxy probe` 可随时手动复核
 
-`redsocks` 是**只认 IP** 的透明重定向器：它用 `SO_ORIGINAL_DST` 取出原始目标，
-然后向代理发 `CONNECT <IP>:<端口>`。而"域名 → IP"这一步发生在**本机**
-（`curl` 先 `getaddrinfo()` 再 `connect()`），**早于** SSH 隧道：
+### ② 全自动代理上网
 
-```
-curl www.google.com
-  ↓ ① 本机查 DNS        ← 被污染：得到 69.171.235.22（Facebook 的地址）
-  ↓ ② 连接 69.171.235.22:443
-  ↓ ③ iptables 劫持 → 12345 → redsocks
-  ↓ ④ redsocks 用 SO_ORIGINAL_DST 取出"原始目标" = 69.171.235.22
-  ↓ ⑤ 经隧道发 CONNECT 69.171.235.22:443
-     ↑ 域名在这里早就没了，只剩 IP
-```
+**需求**：任何程序（包括不认 `HTTP_PROXY` 环境的）都自动走代理，用户与应用都无感知。
 
-本机实测数据（同一时刻、同一条隧道，只换 IP）：
+**实现**：
 
-| 递给上游的东西 | 结果 |
-| --- | --- |
-| `CONNECT 142.251.155.119:443`（真实 IP） | **200** |
-| `CONNECT 69.171.235.22:443`（污染 IP） | **000 / Empty reply** |
-| `CONNECT` + 故意错误 IP + 正确 SNI `www.google.com` | **000** —— 上游入口不会按 SNI 还原 |
-| `CONNECT www.google.com:443`（带域名） | **200** |
+- **内核级劫持**：`iptables -t nat OUTPUT` 链把 TCP 重定向到本地嗅探代理，程序侧零改动
+- **真透明**：程序以为自己直连成功，`SO_ORIGINAL_DST` 还原出它原本要去的地址
+- **局域网不受影响**：`0/8`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、
+  `224/4`、`240/4`、`127/8` 全部直连
+- **不打断已有连接**：链首 `conntrack ESTABLISHED,RELATED → RETURN`，切换规则时正在传输的流不受影响
+- **原子切换**：先把链建完整，**最后一步**才挂到 `OUTPUT`，断流窗口最小
+- **上游故障即回滚**：激活前做端到端自检，失败立刻摘规则，绝不留下半死状态
 
-结论：**VPN/代理只能决定"从哪个出口出去"，决定不了"去哪个 IP"。**
-域名必须在某一层被还原，V7.1 选择在树莓派上从 SNI 还原，再交给上游解析 ——
-这样解析发生在隧道另一侧，本机 DNS 干不干净都不影响。
+### ③ 无感断开 + 清理
 
-另外，这也**不需要**任何全局 DNS 改造：国内站点仍走原来的国内 DNS，
-解析结果照旧是国内边缘，实测 `taobao` 97ms、`baidu` 191ms，无退化。
+**需求**：隧道断开后必须立刻能上网，不能出现"断开后上不了网、必须重启服务"。
 
----
+**实现**：
 
-## 四、V6.1 的两个致命缺陷：根因与真实证据
+- **先摘跳转，再清链**：`-D OUTPUT` 执行的那一刻流量就已经回到直连，后面清理失败也不影响上网
+- **三重兜底**：
+  1. 端口消失 → 事件循环立即 `bringDown`
+  2. 收到 `SIGTERM` → 进程自己清理后退出
+  3. `systemd ExecStopPost` → 无论崩溃、`systemctl stop`、关机，都再清一次
+- **启动自清**：每次启动先检查并清除上次异常退出留下的规则
+- **幂等 cleanup**：`transparent-proxy cleanup` 可重复执行，随时手动恢复直连
+- **清理彻底**：`OUTPUT` 跳转、自定义链、IPv6 阻断、本地监听进程，一个不留
+- **重连自愈**：隧道重新上线会自动重新激活，**不需要重启服务**
 
-### 缺陷① 先启动服务、后建立反向隧道 → 毫无反应
+### ④ 避免 DNS 问题
 
-| # | 真因 | 证据 |
-| --- | --- | --- |
-| A | `detect_ssh_service()` 用 `grep -iE 'ssh'` 匹配 `systemctl list-units` 的**整行输出**，把本服务自己的描述 `...via SSH Reverse Tunnel` 当成了 SSH 服务 | 已部署机器的真实日志：`🔍 监听 SSH 服务: [transparent-proxy]` —— 它一直在 `journalctl -f -u transparent-proxy` 监听自己 |
-| B | V6.1 依赖的正则 `remote forward success` 是 **SSH 客户端 `-v` 的 debug 文本**，服务端 sshd 在默认 `LogLevel=INFO` 下**永远不会**写这一行 | 见下表，现网 journal 全文检索无此串 |
-| C | Ubuntu/Debian 24.04 默认启用 `ssh.socket` 套接字激活，平时 `ssh.service` 是 `inactive`，`systemctl is-active ssh` 返回非 0，直接掉进 A 的错误分支 | `systemctl is-active ssh` → `inactive`；`ssh.socket` → `active (listening)` |
+**需求**：不要靠修 DNS（DoT / `/etc/hosts` / 改 `resolv.conf`）来让代理可用。
 
-### 真实日志文本对照表（答案：事件到底长什么样）
+**实现**：
 
-以下全部来自本机 `journalctl -o cat -t sshd` 实测：
+- **不碰系统 DNS**：安装与运行都不修改 `resolv.conf`、不写 `/etc/hosts`、不开 DoT
+- **向上游发域名**：从 TLS ClientHello 的 SNI 或 HTTP 的 `Host` 头取出域名，
+  发给对端的是 `CONNECT www.google.com:443`
+- **解析发生在对端**：域名在隧道另一侧解析，本机 DNS 被投毒也不影响 TLS/HTTP 站点
+- **嗅探不到就兜底**：非 TLS/HTTP 协议取不到域名时退回原始 IP，行为等同传统透明代理
+- **本机 DNS 只决定"连哪个 IP"**：连到任何可路由 IP 都会被 REDIRECT 截住，所以污染 IP 不影响成功率
 
-| 场景 | sshd 实际输出（逐字） | V6.1 能否匹配 |
-| --- | --- | --- |
-| 公钥登录成功 | `Accepted publickey for pi from 192.168.3.52 port 62004 ssh2: ED25519 SHA256:xxx` | ✅ |
-| 密码登录成功 | `Accepted password for pi from 192.168.3.52 port 62004 ssh2` | ✅ |
-| 会话打开（`-N` 也会打） | `pam_unix(sshd:session): session opened for user pi(uid=1000) by pi(uid=0)` | ✅ |
-| 对端断开 | `Received disconnect from 192.168.3.52 port 62004:11: disconnected by user` | ✅ |
-| 对端断开（另一句） | `Disconnected from user pi 192.168.3.52 port 62004` | ✅ |
-| 会话关闭 | `pam_unix(sshd:session): session closed for user pi` | ✅ |
-| 连接被复位 | `Connection reset by authenticating user pi 192.168.3.52 port 61376 [preauth]` | ✅ |
-| sshd 重启 | `Server listening on 0.0.0.0 port 22.` | — |
-| 反向隧道建立成功 | **`remote forward success ...`** | ❌ **只存在于客户端 debug，服务端不产生** |
+实测对照（这台机器上 DNS 确实被投毒）：
 
-**结论：事件文本只能靠"宽松正则 + 多重事件源"，绝不能依赖单一字符串。**
+| 场景 | 结果 |
+|---|---|
+| 真实 IP 直连 `www.google.com` | 200 |
+| 投毒 IP（`174.132.167.252`）直连 | 000 / `Empty reply` |
+| 投毒 IP + 嗅探器还原域名 | **200** |
+| 投毒 IP 不还原域名、直接把 IP 递给上游 | 000（对端不会替我们嗅探） |
 
-### 缺陷② 断开反向隧道后彻底上不了网
+### ⑤ CPU 使用率
 
-| # | 真因 |
-| --- | --- |
-| A | 断开事件根本没被触发（见缺陷①）→ `cleanup_iptables` 不执行 → 规则继续把流量劫持到 12345，而本地代理背后是一个已经死掉的 7890 → 全站超时 |
-| B | 豁免对象搞错了：V6.1 用 `id -u redsocks`（=123）做 owner 豁免，但打包的 `redsocks.service` 里 `User=` **为空**，即以 **root** 运行 → 豁免规则形同虚设（V7.1 已不需要 owner 豁免） |
-| C | 没有任何兜底：隧道被静默掐断（断电、断 WiFi，日志一条都没有）时，永远不会有人来拆规则 |
+**需求**：常驻进程要足够轻，不能为了代理把树莓派 CPU 吃掉。
 
----
+**实现**：
 
-## 五、事件模型（三个事件源 + 状态机）
+- **`splice(2)` 零拷贝**：转发用 `io.Copy` + `*net.TCPConn.ReadFrom`，数据不经过用户态
+- **缓冲区池**：嗅探用的 16 KiB 缓冲 `sync.Pool` 复用，每条连接零额外分配
+- **不 fork `ss`**：端口表直读 `/proc/net/tcp{,6}`，只在用户态解析
+- **单 goroutine 状态机**：没有锁竞争、没有唤醒风暴；每条连接只有 2 个 goroutine
+- **自检间隔可调**：`HEALTH_EVERY` 默认 60 秒一次，空闲时几乎不占 CPU
 
-```
-  ┌────────────────────────────────────────────────────────────┐
-  │ ① journalctl -f -o cat -t sshd   登录/断开类事件（宽松正则） │
-  │ ② 内核 socket 表边缘检测          1s 拍频，只对"新增监听端口"动作│
-  │ ③ 健康看门狗                      端口消失 / 嗅探器退出 / 204 │
-  └────────────────────────────────────────────────────────────┘
-                                 ↓
-      reconcile()  实时探测真实状态（不是照抄事件），再决定切换
-                                 ↓
-         成功：起嗅探器 → 装规则 → **端到端 204 自检**
-         失败：一律 fail-open —— 拆规则 + 停嗅探器 → 回到直连
-```
+实测（树莓派 aarch64，8 核）：
 
-关键设计：
+| 场景 | CPU |
+|---|---|
+| 空闲（含每秒端口表采样） | ≈ **0.4% 单核**（整机 ≈0.05%） |
+| 转发 512 MiB | **< 10 ms**（不到一个时钟节拍） |
+| 200 并发连接 | 与直连持平 |
 
-1. **不依赖日志文本正确性**。反向隧道建立的必然结果是"多出一个监听端口"，这个事实来自内核，`LogLevel` 调成什么都不影响。日志只是让它更快触发。
-2. **日志事件源按 syslog 标识符过滤**（`-t sshd`），与 unit 名、套接字激活、sshd 重启全部解耦；本机没日志历史时自动退回 `-u ssh -u sshd -u 'ssh@*'`。
-3. **fail-open 优先于一切**：探测不到、嗅探器起不来、204 自检失败，全部立即拆规则回到直连，绝不把全网长期掐死。
-4. **拆规则顺序是反的**：先摘 `OUTPUT` 跳转（**这一刻流量立刻回直连**），再清空并删除自定义链。
-5. **conntrack 豁免**：`-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN` 放在链首，切换期间已有连接不断。
-6. **原地修复**：隧道端口还在、只是嗅探器挂了时，直接重启嗅探器→重装规则→自检，不会白白把网络切回直连一次。
-7. **三层兜底**：进程 `trap EXIT/INT/TERM/HUP` + systemd `ExecStopPost=... cleanup` + 启动时自清残留。
-8. **本地代理由守护进程自己拉起**（fork + pidfile + 端口校验），不再经过 `systemctl`。
-   V7.0 曾因在 systemd 停止事务里同步 `systemctl stop redsocks` 而**死锁 61 秒**并被 `SIGKILL`，这条路径已彻底移除。
+### ⑥ 易于诊断
 
-### 两个必须知道的坑
+**需求**：出问题时能一眼看出"隧道识别到没有、规则在不在、域名解析成什么、卡在哪一步"。
 
-**① 不要用 `curl --proxy http://127.0.0.1:12345` 去"测试"嗅探器。**
-它是透明重定向器，不解析 HTTP 代理请求，而是用 `SO_ORIGINAL_DST` 取原始目标。
-直连 12345 时"原始目标"就是 12345 自己 → 它会连自己直到撞满连接上限（V6.1 实测 128 conn 全满）。
-本脚本的自检是**不带任何 `--proxy` 参数**发起请求，让流量真正被 iptables 劫持走完整链路。
+**实现**：
 
-**② 自定义链不能叫 `TPROXY`。**
-`TPROXY` 是 iptables 的内置 target 名，`iptables -t nat -N TPROXY` 会直接报
-`No chain/target/match by that name`。本项目用的是 `TRANSPROXY`。
-
----
-
-## 六、手动部署（不用 install.sh）
-
-### 1. 装依赖
+- **四个命令**：`status` / `probe` / `cleanup` / `version`
+- **中文日志**：每个关键动作一行，带时间戳，包含触发源
+- **域名对照日志**：`sniffer.log` 记录 `域名 → 本机 DNS 给的 IP`，一眼看出污染
+- **状态文件**：`/run/transparent-proxy/state.json`（模式、端口、协议、PID、更新时间）
+- **探测过程可见**：`🔍 正在探测候选端口: [7890 8080]` → `🎯 命中 ... 协议 ...`
+- **失败原因明确**：`❌ 透明链路自检失败（... 未返回 2xx），立即回滚`
 
 ```bash
-sudo apt update
-sudo apt install -y iptables curl python3
+sudo transparent-proxy status      # 状态 + 最近解析 + iptables 规则 + 候选端口
+sudo transparent-proxy probe       # 隧道端口能被识别吗？逐个探测
+sudo journalctl -u transparent-proxy -n 50
+sudo tail -20 /run/transparent-proxy/sniffer.log
 ```
-
-### 2. 装文件
-
-```bash
-sudo install -m 0755 transparent-proxy-daemon.sh /usr/local/bin/transparent-proxy-daemon.sh
-sudo install -d -m 0755 /usr/local/lib/transparent-proxy
-sudo install -m 0755 transparent-sniffer.py /usr/local/lib/transparent-proxy/transparent-sniffer.py
-sudo install -m 0644 transparent-proxy.service /etc/systemd/system/transparent-proxy.service
-```
-
-### 3. 启动
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now transparent-proxy.service
-```
-
-> 从旧版升级：`install.sh` 会自动 `disable --now redsocks`，守护进程启动时也会兜底停掉它。
-> 因为旧的 `redsocks` 占着 12345，不让位的话嗅探器 bind 不上。
-
-### 4. Windows 端开隧道（务必带 `-N -R`）
-
-```powershell
-ssh -N -R 7890:127.0.0.1:57777 pi@<树莓派IP>
-```
-
-- `-N` 不执行远程命令，只做转发
-- `-R 7890:127.0.0.1:57777` 把 Windows 的 57777 映射成树莓派的 127.0.0.1:7890
-- 代理软件必须开 **"允许局域网连接" / Allow LAN**
-- 想开机自动连，用 Windows 的「任务计划程序」开机登录时静默执行（`ssh -N -R ...`）
 
 ---
 
-## 七、验证
+## 二、功能清单
+
+- 自动探测 SSH 反向隧道端口，支持 **HTTP CONNECT** 与 **SOCKS5** 两种上游
+- TLS **SNI** 与 HTTP **Host** 嗅探，向上游发送**域名**而非 IP
+- 内核级透明劫持，**应用零配置**
+- 隧道上线自动激活、下线自动退出、重连自动恢复
+- 激活前**端到端自检**，失败**自动回滚**
+- 周期性**健康检查**，连续失败**原地修复**（重启代理 → 重装规则 → 自检）
+- 断线**优先摘跳转**，保证"断开即恢复直连"
+- `SIGTERM` 优雅清理 + `systemd ExecStopPost` 兜底
+- **IPv6 兜底阻断**（filter 表），防止流量绕过代理直连
+- **单实例**保护（flock），重复启动会直接报错退出
+- **残留接管**：端口被旧进程占用时，按 `cmdline` 精确识别并接管，不误杀
+- 嗅探日志自动轮转（超过 1 MiB 截断）
+- 全部参数可用环境变量覆盖
+
+## 三、技术特点
+
+- **单文件**：`transparent-proxy.go`，纯标准库，`CGO_ENABLED=0` 静态编译，约 5 MB
+- **结构性无死锁**：状态机单 goroutine，状态无锁；外部命令全部带超时；不调用 `systemctl`
+- **零拷贝转发**：`splice(2)`，数据不进用户态
+- **启动快、重启快**：冷启动即完成校准，`systemctl restart` 实测 **0.16–0.42 秒**
+- **内存小**：常驻约 **10 MiB**
+- **依赖少**：运行只需 `iptables`；端口表不依赖 `ss`，事件源不依赖 `rsyslog`
+- **可回滚**：历史实现完整归档在 `ref/`，`git checkout v7.1` 可整体回退
+
+---
+
+## 四、快速开始
 
 ```bash
-# 1) 实时日志
-sudo journalctl -u transparent-proxy -f
-# 期待看到（顺序可能略有不同）：
-#   🔍 正在探测候选端口: 7890 ... （触发源: 冷启动 / 新增监听端口 [7890] / SSH 事件）
-#   🎯 命中可用代理: 端口 [7890], 协议 [http-connect]
-#   🕵 嗅探代理已就绪（12345 → 127.0.0.1:7890 / http-connect），域名由反代解析
-#   🚀 系统级透明代理已激活（127.0.0.1:7890 / http-connect）
+git clone https://github.com/sfqr0414/transparent-proxy.git
+cd transparent-proxy
+sudo bash install.sh              # 需要 Go 工具链；也可先 make build 再拷二进制
+```
 
-# 2) 看它到底把哪些域名交给了上游（这是 V7.1 的核心证据）
+然后在你自己的电脑上建隧道（三个占位符的含义见开头的表格）：
+
+```bash
+ssh -N -R <树莓派端口>:127.0.0.1:<本机代理端口> <用户>@<树莓派地址>
+```
+
+例如：
+
+```bash
+ssh -N -R 7890:127.0.0.1:57777 pi@raspberrypi.local
+```
+
+验证：
+
+```bash
+sudo transparent-proxy status
 sudo tail -f /run/transparent-proxy/sniffer.log
-#   [sni] www.google.com:443        → 69.171.235.22:443
-#   [sni] github.com:443            → 20.205.243.166:443
-#   箭头左边是"递给上游的域名"，右边是本机 DNS 给出的 IP（被污染也没关系）
-
-# 3) 断开反向隧道，期待看到规则立刻消失、网络恢复
-#   🧹 已摘除透明代理规则，直连网络已恢复
-#   🔌 透明代理已关闭（隧道端口 [7890] 已消失），当前为直连
-
-# 4) 状态与诊断
-sudo transparent-proxy-daemon.sh status
-sudo transparent-proxy-daemon.sh probe      # 列出候选端口并逐个探测
-sudo transparent-proxy-daemon.sh cleanup    # 紧急恢复网络
-```
-
-**验证"域名真的被还原"最快的办法**：故意把域名解析到一个假 IP，再访问 ——
-能通就说明域名被嗅探出来了（`tests/real-e2e.sh` 里就是这么断言的）。
-
----
-
-## 八、排障手册
-
-| 现象 | 原因 | 处理 |
-| --- | --- | --- |
-| 日志只出现 `冷启动` 后再无反应 | 隧道没真正起来 | `ss -tln \| grep 7890` 确认；确认 Windows 端命令带了 `-R` 且代理软件开了 Allow LAN |
-| 出现 `命中可用代理` 但立刻 `链路自检失败` | 上游代理类型不对或不可用 | 看它判定的 `协议 [xxx]` 是否正确；直接用 `curl --proxy http://127.0.0.1:7890 https://cp.cloudflare.com/generate_204` 验上游 |
-| `嗅探代理启动失败（未监听 12345）` | 端口被旧 redsocks 或残留实例占用 | `ss -tlnp \| grep 12345` 看谁占着；`sudo systemctl disable --now redsocks` |
-| 个别站点打不开，`sniffer.log` 里域名是 IP | 该协议不发送 SNI/Host（少见） | 属于兜底路径，退化为 V7.0 行为；可针对该域名单独处理 |
-| 日志出现 `🔴 未检测到可用代理，保持直连` | 无候选端口或都不是代理 | `sudo transparent-proxy-daemon.sh probe` 看哪些端口被探测了 |
-| 一直提示探测 `19387/3306/631` 等本机服务 | 正常，探测失败会自动跳过 | 不想被探测可设 `EXTRA_EXCLUDE_PORTS` 环境变量 |
-| 上不了网 | 规则残留 | `sudo /usr/local/bin/transparent-proxy-daemon.sh cleanup`，`journalctl -u transparent-proxy -n 50` 看退出原因 |
-| 需要临时排除某端口 | 环境变量可覆盖 | `Environment=SSH_PORTS=22 EXTRA_EXCLUDE_PORTS="53 631 3306"` 写进 service 的 `[Service]` 段 |
-
-**紧急恢复网络（一条命令，幂等）：**
-
-```bash
-sudo /usr/local/bin/transparent-proxy-daemon.sh cleanup
+# [11:51:51] www.google.com:443      → 185.45.5.35:443
+#            ↑ 递给上游的域名           ↑ 本机 DNS 给的（投毒也无所谓）
 ```
 
 ---
 
-## 九、自动化验证
+## 五、运行流程
 
-```bash
-bash tests/run-tests.sh                   # 37 项断言（T1–T9），全 mock、秒级、不碰真实网络
-sudo bash tests/real-iptables-netns.sh    # 隔离 netns 内用真实 iptables 验证规则语义（10 项）
-sudo bash tests/sniffer-e2e.sh            # 隔离 netns 内验证 SNI 还原（4 项）
-sudo bash tests/real-e2e.sh               # 真机端到端：真 iptables + 真 SOCKS5 + 真公网（20 项）
 ```
-
-`real-e2e.sh` 覆盖：
-
-1. **先启动服务、后建隧道** → 隧道上线后自动探测并激活，不带 `--proxy` 的 curl 也能走代理；
-2. **域名还原** → 故意 `--resolve www.google.com:443:203.0.113.7`，上游收到的是
-   `CONNECT www.google.com:443` 而**不是**那个假 IP；
-3. **断开反向隧道** → 规则自动摘除、nat 表干净、嗅探器停止、直连 curl 恢复 204；
-4. **隧道重连**（无需重启服务）与 **SIGTERM 优雅退出**不残留规则。
-
-运行 `real-e2e.sh` 前先 `sudo systemctl stop transparent-proxy`（生产服务也会探测同一个端口，会互相干扰）。
-它内置「后台看门狗 150s 强制拆规则 + 退出 trap」保险，全程约 20 秒。
+        ┌──────────── 事件源 ────────────┐
+        │ journalctl -f -t sshd          │  登录 / 断连
+        │ /proc/net/tcp{,6} （每秒）      │  端口出现 / 消失
+        └───────────────┬────────────────┘
+                        ▼
+              单 goroutine 状态机
+                        │
+      ┌─────────────────┼──────────────────┐
+      ▼                 ▼                  ▼
+  并发探测端口      启停嗅探代理        安装/摘除规则
+  (CONNECT/SOCKS5)  (进程内监听)       (带超时，失败回滚)
+                        │
+                        ▼
+   客户端 ──REDIRECT──▶ 12345 ──嗅探 SNI/Host──▶ CONNECT 域名:443
+                                                    │
+                                              SSH 反向隧道
+                                                    ▼
+                                            对端解析 + 连接
+```
 
 ---
 
-## 十、可调参数
+## 六、参数
 
-全部可通过环境变量覆盖（写进 service 的 `[Service]` 段，或手动 `sudo FOO=bar bash script`）：
+全部通过环境变量覆盖（systemd 用 `Environment=`）：
 
 | 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `PROXY_PORT` | `12345` | 嗅探器本地端口（也是 REDIRECT 目标） |
-| `SNIFFER_BIN` | `/usr/local/lib/transparent-proxy/transparent-sniffer.py` | 嗅探器路径 |
-| `SNIFFER_LOG` | `1` | 是否记录每条连接的域名（`0` 关闭；超过 1MB 自动清空） |
-| `SNIFF_TIMEOUT` | `0.8` | 等待客户端首包（含 SNI）的秒数 |
-| `BLOCK_IPV6` | `1` | 阻断直连 IPv6：隧道只走 IPv4，不阻断的话 IPv6 会绕过代理直连（设 `0` 关闭） |
-| `EXEMPT_UIDS` | 空 | 这些 UID 的进程不走透明代理（空格分隔；本机自带上游时用得上） |
-| `TEST_URL` | `http://cp.cloudflare.com/generate_204` | 探测上游代理用 |
-| `VERIFY_URL` | `https://cp.cloudflare.com/generate_204` | 端到端 204 自检用 |
-| `TICK` | `1` | 事件循环节拍（秒） |
-| `HEALTH_EVERY` | `20` | 每 N 拍做一次端到端自检 |
-| `HEALTH_FAIL_LIMIT` | `2` | 连续 N 次自检失败才动手 |
-| `MIN_RECONCILE_GAP` | `2` | 同一状态的最小重入间隔（秒），防抖 |
-| `SSH_PORTS` | `22` | 不作为隧道候选的端口 |
-| `EXTRA_EXCLUDE_PORTS` | `53 139 445 631 3306 3389` | 同上 |
-| `STATE_DIR` | `/run/transparent-proxy` | 状态、锁、嗅探日志目录 |
+|---|---|---|
+| `PROXY_HOST` | `127.0.0.1` | 嗅探代理监听地址 |
+| `PROXY_PORT` | `12345` | 嗅探代理监听端口，也是 REDIRECT 目标 |
+| `TUNNEL_IP` | `127.0.0.1` | 反向隧道落地地址 |
+| `STATE_DIR` | `/run/transparent-proxy` | 状态文件、日志 |
+| `TEST_URL` | `http://cp.cloudflare.com/generate_204` | 探测上游用 |
+| `VERIFY_URL` | `https://cp.cloudflare.com/generate_204` | 端到端自检用 |
+| `TICK` | `1s` | 端口表采样周期 |
+| `PROBE_WAIT` | `4s` | 单轮探测总预算 |
+| `PROBE_CONNECT_TIMEOUT` | `1s` | 单端口探测超时 |
+| `HEALTH_EVERY` | `60` | 每 N 个 tick 做一次链路自检 |
+| `HEALTH_FAIL_LIMIT` | `2` | 连续失败几次触发原地修复 |
+| `MIN_RECONCILE_GAP` | `2s` | 两次状态迁移最小间隔（防抖） |
+| `RETRY_DELAY` | `5s` | 修复失败后的重试间隔 |
+| `SSH_PORTS` | `22` | 永不代理的端口 |
+| `EXTRA_EXCLUDE_PORTS` | `53 139 445 631 3306 3389` | 额外排除 |
+| `BLOCK_IPV6` | `1` | 阻断直连 IPv6（隧道只走 IPv4） |
+| `EXEMPT_UIDS` | 空 | 这些 UID 的进程不走代理 |
+| `SNIFF_TIMEOUT` | `800ms` | 等客户端首包的时长；超时按 IP 兜底 |
+| `SNIFF_LOG` | `1` | 是否记录域名解析日志 |
+| `SNIFF_LOG_LIMIT` | `1048576` | 日志超过该大小自动截断 |
 
-**说明**：候选端口一律跳过 `< 1024` 的端口，所以反向隧道请使用 **1024 以上的端口**（7890 / 1080 / 8080 都可以）。
-嗅探器同时支持 `http-connect` 与 `socks5` 两种上游：前者发 `CONNECT <域名>:443`，
-后者用 `ATYP=3` 把域名原样递过去，效果一致。
+---
+
+## 七、性能实测
+
+树莓派 aarch64 / 8 核，独立 netns，上游与目标都是 Python 程序（最不利情况）：
+
+| 项目 | 直连 | 经代理 | 差异 |
+|---|---|---|---|
+| 单流吞吐 | 2598 MiB/s | **2205 MiB/s** | −15% |
+| 200 并发 × 32 KiB | 0.095 s | **0.089 s** | −6% |
+| 200 次短连接 | 0.110 s | **0.134 s** | +0.12 ms/次 |
+| 常驻内存 | — | **约 10 MiB** | — |
+| 空闲 CPU | — | **≈0.4% 单核** | — |
+| 转发 512 MiB 的 CPU | — | **< 10 ms** | — |
+
+那 15% 吞吐差主要来自"多了一跳 Python 上游"，不是本程序的拷贝开销。
+复现：`sudo bash tests/bench.sh`。
+
+---
+
+## 八、测试
+
+```bash
+sudo bash tests/real-e2e.sh   # 23 项真机端到端（真 iptables + 真上游 + 真外网）
+sudo bash tests/bench.sh      # 性能基准（独立 netns）
+```
+
+真机 e2e 里最关键的三条：
+
+1. `curl` 不带任何 `--proxy` 参数能通 → 证明是**透明**的
+2. `--resolve www.google.com:443:203.0.113.7` 时上游收到 `CONNECT www.google.com:443`
+   而不是那个假 IP → 证明**域名还原**生效
+3. 杀掉上游后规则被摘除、`curl` 直连恢复 204 → 证明**断线不断网**
+
+---
+
+## 九、边界与限制
+
+- **只处理 TCP**。UDP（含 QUIC/HTTP3）不劫持；需要的话可自行加
+  `-p udp --dport 443 -j REJECT`，代价是部分站点降级到 TCP。
+- **只有 TLS/HTTP 能还原域名**。其他协议退回原始 IP，此时行为等同传统透明代理
+  （本机 DNS 正确时照样能用）。
+- **不做 DNS 劫持、不做 DNS 加密**。本程序绕开 DNS，而不是修它。
+- **隧道仅监听回环**。`ssh -R` 不要加 `-g`，否则会把代理暴露到局域网。
+- **需要 root**：iptables 与底层 socket 选项都需要 `CAP_NET_ADMIN`。
+
+---
+
+## 十、目录结构与归档
+
+```
+transparent-proxy.go          实现（单文件，1600+ 行）
+transparent-proxy.service     systemd 单元
+install.sh                    编译安装（幂等）
+Makefile                      build / e2e / install
+tests/real-e2e.sh             真机端到端验收
+tests/bench*.py, bench.sh     性能基准
+ref/v6.1/                     最初的 redsocks 版本（202 行 bash）
+ref/v7.1/                     嗅探器版本（791 行 bash + 372 行 Python）
+```
+
+`ref/` 里保存前两代完整实现（v6.1 的 redsocks 版、v7.1 的 bash+Python 版），
+只用于对照与回溯，不建议部署；详见 [ref/README.md](ref/README.md)。
+
+---
+
+## 十一、版本历史
+
+| 版本 | 说明 |
+|---|---|
+| **V8.0** | Go 单文件重写：单 goroutine 状态机、`splice` 零拷贝、`/proc` 端口表、进程内代理、不依赖 systemd 管理进程 |
+| V7.1 | bash + Python 嗅探器：域名交给上游解析，解决 DNS 污染导致的 TLS 失败 |
+| V7.0 | 事件驱动重构：修复"先启动服务后建隧道不生效"与"断开后断网" |
+| V6.1 | 原始版本（redsocks 转发），归档在 `ref/v6.1/` |
