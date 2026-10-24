@@ -1,0 +1,29 @@
+[Unit]
+Description=Transparent Proxy Daemon via SSH Reverse Tunnel
+After=network.target network-online.target ssh.service sshd.service redsocks.service
+Wants=network-online.target redsocks.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+
+# 显式授权底层网络管理特权，即使被恶意利用也无法越界
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+
+# 执行入口
+ExecStart=/usr/local/bin/transparent-proxy-daemon.sh
+
+# 兜底清理：无论正常停止还是意外崩溃，无条件清理防火墙，保证不残留断网
+ExecStopPost=/usr/local/bin/transparent-proxy-daemon.sh cleanup
+
+# 进程异常退出后自动拉起
+Restart=on-failure
+RestartSec=5s
+
+KillMode=mixed
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target
