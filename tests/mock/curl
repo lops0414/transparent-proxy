@@ -1,0 +1,49 @@
+#!/bin/bash
+# 测试替身：curl
+# 根据 $MOCK_STATE/proxies 中的 "port|type" 决定上游代理是否可用；
+# 对 127.0.0.1:12345（redsocks 本身）则看 $MOCK_STATE/redsocks_ok 标记。
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+
+proxy=""; out=""
+while [ $# -gt 0 ]; do
+	case $1 in
+		--proxy) proxy=$2; shift 2 ;;
+		--noproxy|-o|-w|--connect-timeout|--max-time) shift 2 ;;
+		*) shift ;;
+	esac
+done
+
+# 没有 --proxy 参数 = 走透明路径（iptables 劫持），用独立标记模拟整条链路
+if [ -z "$proxy" ]; then
+	[ -f "$state/transparent_ok" ] && echo 204 || echo 000
+	exit 0
+fi
+
+port=$(printf '%s' "$proxy" | sed -nE 's#^[a-z0-9]+://127\.0\.0\.1:([0-9]+)$#\1#p')
+if [ -z "$port" ]; then
+	echo 000
+	exit 0
+fi
+
+if [ "$port" = "12345" ]; then
+	[ -f "$state/redsocks_ok" ] && echo 204 || echo 000
+	exit 0
+fi
+
+case $proxy in
+	http://*) want=http-connect ;;
+	socks5h://*) want=socks5 ;;
+	socks5://*) want=socks5 ;;
+	*) want=unknown ;;
+esac
+
+case $proxy in
+	socks5h://*|socks5://*) [ "$want" = socks5 ] || true ;;
+esac
+
+if grep -qx "$port|$want" "$state/proxies" 2>/dev/null; then
+	echo 204
+else
+	echo 000
+fi
+exit 0

@@ -1,0 +1,55 @@
+#!/bin/bash
+# 测试替身：systemctl
+# 只实现被测脚本用到的子命令。restart redsocks 会调用真实 redsocks -t 校验配置，
+# 从而真实复现"配置非法 → 启动失败 → 必须 fail-open"的路径。
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+# 允许带 --no-block 等开关：去掉它们，剩下的第 1 个是子命令，最后 1 个是 unit
+args=()
+NOBLOCK=0
+for a in "$@"; do
+	if [ "$a" = "--no-block" ]; then
+		NOBLOCK=1
+	else
+		args+=("$a")
+	fi
+done
+cmd=${args[0]:-}
+unit=""
+for a in "${args[@]}"; do unit=$a; done
+
+case $cmd in
+	is-active)
+		case $unit in
+			redsocks)
+				if [ -f "$state/redsocks_running" ]; then echo active; exit 0; fi
+				echo inactive; exit 3
+				;;
+			*) echo inactive; exit 3 ;;
+		esac
+		;;
+	restart)
+		case $unit in
+			redsocks)
+				if redsocks -t -c "${REDSOCKS_CONF:-/etc/redsocks.conf}" >/dev/null 2>&1; then
+					: >"$state/redsocks_running"
+					printf 'restart redsocks OK noblock=%s\n' "$NOBLOCK" >>"$state/svc.log"
+					exit 0
+				fi
+				printf 'restart redsocks FAILED (config test)\n' >>"$state/svc.log"
+				exit 1
+				;;
+			*) exit 0 ;;
+		esac
+		;;
+	stop)
+		rm -f "$state/redsocks_running"
+		printf 'stop %s noblock=%s\n' "$unit" "$NOBLOCK" >>"$state/svc.log"
+		exit 0
+		;;
+	show)
+		# systemctl show -p User --value redsocks  →  真机为空（以 root 运行）
+		echo ""
+		exit 0
+		;;
+	*) exit 0 ;;
+esac

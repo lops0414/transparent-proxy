@@ -1,0 +1,55 @@
+#!/bin/bash
+# 测试替身：iptables / ip6tables
+# 目的：
+#   1) 记录全部调用 → 断言"先摘 OUTPUT 跳转、再清链"的关键顺序
+#   2) 对 OUTPUT 上的跳转做最小状态模拟 → 让脚本的 -C 判断真实生效
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+bin=${0##*/}
+printf '%s %s\n' "$bin" "$*" >>"$state/ipt.log"
+
+args=" $* "
+op=""
+for a in "$@"; do
+	case $a in
+		-A|-C|-D|-F|-X|-N|-S) op=$a; break ;;
+	esac
+done
+
+is_output=0
+case $args in *" OUTPUT "*) is_output=1 ;; esac
+
+case $op in
+	-N)
+		printf '%s\n' "${3:-}" >>"$state/chains.$bin"
+		exit 0
+		;;
+	-A)
+		[ "$is_output" = 1 ] || exit 0
+		case $args in
+			*" -j REDSOCKS "*) : >"$state/jump4.on" ;;
+			*" -j REDSOCKS6_BLOCK "*) : >"$state/jump6.on" ;;
+		esac
+		exit 0
+		;;
+	-D)
+		[ "$is_output" = 1 ] || exit 0
+		case $args in
+			*" -j REDSOCKS "*) rm -f "$state/jump4.on" ;;
+			*" -j REDSOCKS6_BLOCK "*) rm -f "$state/jump6.on" ;;
+		esac
+		exit 0
+		;;
+	-C)
+		[ "$is_output" = 1 ] || exit 1
+		case $args in
+			*" -j REDSOCKS "*) [ -f "$state/jump4.on" ] && exit 0 || exit 1 ;;
+			*" -j REDSOCKS6_BLOCK "*) [ -f "$state/jump6.on" ] && exit 0 || exit 1 ;;
+		esac
+		exit 1
+		;;
+	-S)
+		[ -f "$state/jump4.on" ] && echo '-A OUTPUT -p tcp -j REDSOCKS'
+		exit 0
+		;;
+esac
+exit 0

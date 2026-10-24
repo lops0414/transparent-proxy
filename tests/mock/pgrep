@@ -1,0 +1,7 @@
+#!/bin/bash
+# 测试替身：pgrep -x redsocks
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+[ -f "$state/redsocks_running" ] || exit 1
+[ "${1:-}" = "-x" ] && [ "${2:-}" = "redsocks" ] && { echo 4242; exit 0; }
+echo 4242
+exit 0

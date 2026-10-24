@@ -1,0 +1,6 @@
+#!/bin/bash
+# 测试替身：ps -o uid= -p PID
+# 真机打包的 redsocks.service 中 User= 为空 → 以 root(0) 运行。
+# 这里默认返回 0，用于验证"不会错误地豁免 uid 123"。
+echo "${MOCK_REDSOCKS_UID:-0}"
+exit 0

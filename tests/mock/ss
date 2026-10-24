@@ -1,0 +1,36 @@
+#!/bin/bash
+# 测试替身：ss
+# 监听端口来源：$MOCK_STATE/ports（用例写入）；
+# redsocks 处于运行态时额外监听 12345。
+# 行为对齐真实 ss：带过滤器时依然输出命中的行，而不是只给退出码。
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+
+want=""
+for a in "$@"; do
+	case $a in
+		sport\ =\ :*) want=${a##*:} ;;
+	esac
+done
+
+listeners() {
+	cat "$state/ports" 2>/dev/null
+	[ -f "$state/redsocks_running" ] && echo 12345
+	true
+}
+
+emit() {
+	printf 'LISTEN 0      4096       127.0.0.1:%s    0.0.0.0:*\n' "$1"
+}
+
+if [ -n "$want" ]; then
+	if listeners | grep -qx "$want"; then
+		emit "$want"
+		exit 0
+	fi
+	exit 1
+fi
+
+for p in $(listeners | sort -un); do
+	emit "$p"
+done
+exit 0

@@ -1,0 +1,3 @@
+#!/bin/bash
+# 测试替身：service（systemd 不存在时的后备路径）
+exec systemctl "$@"

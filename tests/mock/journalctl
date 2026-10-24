@@ -1,0 +1,20 @@
+#!/bin/bash
+# 测试替身：journalctl
+#  -f  → 持续跟踪 $MOCK_STATE/events（测试用例往里追加真实格式的 sshd 日志行）
+#  否则 → 用于 detect_log_matcher 探测：$MOCK_STATE/sshd_history 存在则返回一行
+state=${MOCK_STATE:?MOCK_STATE 未设置}
+
+follow=0
+for a in "$@"; do
+	[ "$a" = "-f" ] && follow=1
+done
+
+if [ "$follow" = 1 ]; then
+	touch "$state/events"
+	exec tail -n +1 -F "$state/events" 2>/dev/null
+fi
+
+if [ -s "$state/sshd_history" ]; then
+	head -n 1 "$state/sshd_history"
+fi
+exit 0
